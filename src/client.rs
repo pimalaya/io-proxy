@@ -28,6 +28,7 @@
 //! # fn main() {}
 //! ```
 
+use core::{error::Error, fmt};
 #[cfg(feature = "std")]
 use core::{
     future::Future,
@@ -43,7 +44,6 @@ use io_free::{
     pump::{Pump, PumpState},
 };
 use io_free::{io::Io, net::Handle};
-use thiserror::Error;
 
 use crate::coroutine::Proxy;
 #[cfg(feature = "std")]
@@ -54,16 +54,52 @@ use crate::http::connect::HttpConnectError;
 use crate::socks::v5::connect::Socks5ConnectError;
 
 /// Errors returned by a pump of the handshakes.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ProxyClientError {
     /// The SOCKS5 handshake failed.
     #[cfg(feature = "socks5")]
-    #[error(transparent)]
-    Socks5(#[from] Socks5ConnectError),
+    Socks5(Socks5ConnectError),
     /// The HTTP `CONNECT` handshake failed.
     #[cfg(feature = "http")]
-    #[error(transparent)]
-    Http(#[from] HttpConnectError),
+    Http(HttpConnectError),
+}
+
+impl ProxyClientError {
+    /// The handshake error this one forwards, message and source alike.
+    fn inner(&self) -> &(dyn Error + 'static) {
+        match *self {
+            #[cfg(feature = "socks5")]
+            Self::Socks5(ref err) => err,
+            #[cfg(feature = "http")]
+            Self::Http(ref err) => err,
+        }
+    }
+}
+
+impl fmt::Display for ProxyClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.inner(), f)
+    }
+}
+
+impl Error for ProxyClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.inner().source()
+    }
+}
+
+#[cfg(feature = "socks5")]
+impl From<Socks5ConnectError> for ProxyClientError {
+    fn from(err: Socks5ConnectError) -> Self {
+        Self::Socks5(err)
+    }
+}
+
+#[cfg(feature = "http")]
+impl From<HttpConnectError> for ProxyClientError {
+    fn from(err: HttpConnectError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// The vocabulary token the handshakes run with under [`run`].

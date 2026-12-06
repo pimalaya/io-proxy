@@ -9,6 +9,8 @@
 //! [RFC 1928]: https://www.rfc-editor.org/rfc/rfc1928
 //! [RFC 1929]: https://www.rfc-editor.org/rfc/rfc1929
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{
@@ -16,7 +18,6 @@ use io_free::{
     net::{Handle, NetError},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::ProxyIo,
@@ -28,45 +29,79 @@ use crate::{
 };
 
 /// Failure causes during the SOCKS5 `CONNECT` handshake.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum Socks5ConnectError {
     /// The proxy replied with a SOCKS version other than `0x05`.
-    #[error("SOCKS5 connect failed: proxy returned version {0:#04x}, expected 0x05")]
     UnexpectedVersion(u8),
     /// The proxy accepted none of the offered authentication methods.
-    #[error("SOCKS5 connect failed: proxy rejected all offered authentication methods")]
     NoAcceptableAuthMethod,
     /// The proxy selected an authentication method the client did not
     /// offer or does not support.
-    #[error("SOCKS5 connect failed: proxy selected unsupported authentication method {0:#04x}")]
     UnsupportedAuthMethod(u8),
     /// The proxy asked for username/password auth but no credentials were
     /// configured.
-    #[error(
-        "SOCKS5 connect failed: proxy requires authentication but no credentials were provided"
-    )]
     AuthRequired,
     /// The auth sub-negotiation carried a version other than `0x01`.
-    #[error("SOCKS5 connect failed: invalid auth sub-negotiation version {0:#04x}, expected 0x01")]
     UnexpectedAuthVersion(u8),
     /// The proxy rejected the username/password credentials.
-    #[error("SOCKS5 connect failed: proxy rejected the username/password credentials")]
     AuthRejected,
     /// The proxy refused the `CONNECT` with a known reply code.
-    #[error("SOCKS5 connect failed: {0}")]
     Reply(Socks5Reply),
     /// The proxy replied with a reply code outside the RFC 1928 range.
-    #[error("SOCKS5 connect failed: proxy returned unknown reply code {0:#04x}")]
     UnknownReply(u8),
     /// The proxy reply used an address type the client cannot parse.
-    #[error("SOCKS5 connect failed: proxy returned unknown address type {0:#04x}")]
     UnknownAddressType(u8),
     /// The stream ended before the handshake was complete.
-    #[error("SOCKS5 connect failed: reached unexpected EOF")]
     Eof,
     /// The host failed a read or a write.
-    #[error("SOCKS5 connect failed: network request failed")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for Socks5ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SOCKS5 connect failed: ")?;
+
+        match self {
+            Self::UnexpectedVersion(v) => {
+                write!(f, "proxy returned version {v:#04x}, expected 0x05")
+            }
+            Self::NoAcceptableAuthMethod => {
+                f.write_str("proxy rejected all offered authentication methods")
+            }
+            Self::UnsupportedAuthMethod(m) => {
+                write!(
+                    f,
+                    "proxy selected unsupported authentication method {m:#04x}"
+                )
+            }
+            Self::AuthRequired => {
+                f.write_str("proxy requires authentication but no credentials were provided")
+            }
+            Self::UnexpectedAuthVersion(v) => {
+                write!(
+                    f,
+                    "invalid auth sub-negotiation version {v:#04x}, expected 0x01"
+                )
+            }
+            Self::AuthRejected => f.write_str("proxy rejected the username/password credentials"),
+            Self::Reply(reply) => write!(f, "{reply}"),
+            Self::UnknownReply(code) => write!(f, "proxy returned unknown reply code {code:#04x}"),
+            Self::UnknownAddressType(atyp) => {
+                write!(f, "proxy returned unknown address type {atyp:#04x}")
+            }
+            Self::Eof => f.write_str("reached unexpected EOF"),
+            Self::Net(_) => f.write_str("network request failed"),
+        }
+    }
+}
+
+impl Error for Socks5ConnectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl From<NetError> for Socks5ConnectError {

@@ -17,7 +17,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{fmt, net::Ipv6Addr};
+use core::{error::Error, fmt, net::Ipv6Addr};
 
 use base64_codec::codec::Base64Codec;
 use io_free::{
@@ -26,7 +26,6 @@ use io_free::{
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 
 use crate::coroutine::ProxyIo;
 
@@ -38,26 +37,44 @@ const MAX_HEAD_SIZE: usize = 64 * 1024;
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
 /// Failure causes during the HTTP `CONNECT` handshake.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum HttpConnectError {
     /// The target host is not a registered name or an IP literal.
-    #[error("HTTP CONNECT failed: invalid target host")]
     InvalidHost,
     /// The stream ended before the response head was complete.
-    #[error("HTTP CONNECT failed: reached unexpected EOF")]
     Eof,
     /// The proxy refused the tunnel with a non-2xx status.
-    #[error("HTTP CONNECT failed: proxy refused the tunnel with status {0}")]
     Refused(u16),
     /// The proxy status line could not be parsed.
-    #[error("HTTP CONNECT failed: malformed status line")]
     MalformedStatus,
     /// The response head exceeded the internal cap without terminating.
-    #[error("HTTP CONNECT failed: proxy response head too large")]
     HeadTooLarge,
     /// The host failed a read or a write.
-    #[error("HTTP CONNECT failed: network request failed")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for HttpConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HTTP CONNECT failed: ")?;
+
+        match self {
+            Self::InvalidHost => f.write_str("invalid target host"),
+            Self::Eof => f.write_str("reached unexpected EOF"),
+            Self::Refused(status) => write!(f, "proxy refused the tunnel with status {status}"),
+            Self::MalformedStatus => f.write_str("malformed status line"),
+            Self::HeadTooLarge => f.write_str("proxy response head too large"),
+            Self::Net(_) => f.write_str("network request failed"),
+        }
+    }
+}
+
+impl Error for HttpConnectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl From<NetError> for HttpConnectError {
@@ -484,7 +501,7 @@ mod tests {
         assert!(run.unread.len() > MAX_HEAD_SIZE);
     }
 
-    /// The bound is master's, byte for byte: a head whose blank line ends
+    /// The bound is 0.3.0's, byte for byte: a head whose blank line ends
     /// at byte 64 KiB + 1 is taken, one byte more is too large, whatever
     /// follows in the same read.
     #[test]

@@ -7,22 +7,29 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::net::IpAddr;
-
-use thiserror::Error;
+use core::{error::Error, fmt, net::IpAddr};
 
 use crate::socks::v5::{ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6};
 
 /// Failure building an [`Socks5Address`].
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Socks5AddressError {
     /// The domain name is empty.
-    #[error("SOCKS5 domain name is empty")]
     DomainEmpty,
     /// The domain name exceeds the 255-byte field limit.
-    #[error("SOCKS5 domain name too long: {0} bytes (max 255)")]
     DomainTooLong(usize),
 }
+
+impl fmt::Display for Socks5AddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DomainEmpty => f.write_str("SOCKS5 domain name is empty"),
+            Self::DomainTooLong(n) => write!(f, "SOCKS5 domain name too long: {n} bytes (max 255)"),
+        }
+    }
+}
+
+impl Error for Socks5AddressError {}
 
 /// A SOCKS5 target address.
 ///

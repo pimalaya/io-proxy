@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING**: Moved the handshakes onto [io-free](https://github.com/pimalaya/io-free): `socks::v5::connect::Socks5Connect` and `http::connect::HttpConnect` become the `async fn` coroutines `socks5_connect(io, handle, &target, credentials)` and `http_connect(io, handle, host, port, credentials)`, borrowing their arguments. `coroutine::ProxyCoroutine`, `ProxyCoroutineState` and the old `ProxyYield` are removed; `ProxyYield` is now the request sum of `Proxy`.
+- Raised the minimum Rust version to 1.92, the single MSRV of the Pimalaya family.
+
+- **BREAKING**: Moved the handshakes onto [io-free](https://github.com/pimalaya/io-free), a dependency of the `client` feature: `socks::v5::connect::Socks5Connect` and `http::connect::HttpConnect` become the `async fn` coroutines `socks5_connect(io, handle, &target, credentials)` and `http_connect(io, handle, host, port, credentials)`, borrowing their arguments. `coroutine::ProxyCoroutine`, `ProxyCoroutineState` and the old `ProxyYield` are removed; `ProxyYield` is now the request sum of `Proxy`.
 
   A coroutine consumes exactly the bytes of its handshake and leaves the bytes past it unread in the host's buffer. `http_connect` rejects an invalid host before asking anything of its host, where `HttpConnect::new` failed.
 
@@ -41,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BREAKING**: Removed `PartialEq` and `Eq` from `Socks5ConnectError` and `HttpConnectError`, which `NetError` lacks.
 
-- Added a dependency on io-free, under the `client` feature.
+- Dropped the thiserror dependency: every error is written by hand, its messages and source chain unchanged.
 
 ### Removed
 

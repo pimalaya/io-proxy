@@ -6,29 +6,37 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::fmt;
+use core::{error::Error, fmt};
 
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 
 use crate::socks::v5::AUTH_VERSION;
 
 /// Failure building [`Socks5Credentials`].
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Socks5CredentialsError {
     /// The username is empty: RFC 1929 carries 1 to 255 bytes.
-    #[error("SOCKS5 username empty (min 1 byte)")]
     UsernameEmpty,
     /// The username exceeds the 255-byte field limit.
-    #[error("SOCKS5 username too long: {0} bytes (max 255)")]
     UsernameTooLong(usize),
     /// The password is empty: RFC 1929 carries 1 to 255 bytes.
-    #[error("SOCKS5 password empty (min 1 byte)")]
     PasswordEmpty,
     /// The password exceeds the 255-byte field limit.
-    #[error("SOCKS5 password too long: {0} bytes (max 255)")]
     PasswordTooLong(usize),
 }
+
+impl fmt::Display for Socks5CredentialsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UsernameEmpty => f.write_str("SOCKS5 username empty (min 1 byte)"),
+            Self::UsernameTooLong(n) => write!(f, "SOCKS5 username too long: {n} bytes (max 255)"),
+            Self::PasswordEmpty => f.write_str("SOCKS5 password empty (min 1 byte)"),
+            Self::PasswordTooLong(n) => write!(f, "SOCKS5 password too long: {n} bytes (max 255)"),
+        }
+    }
+}
+
+impl Error for Socks5CredentialsError {}
 
 /// RFC 1929 username/password credentials.
 ///
