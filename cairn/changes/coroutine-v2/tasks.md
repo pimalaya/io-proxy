@@ -22,4 +22,4 @@ change: coroutine-v2
 - [x] Fresh review: the pump's socket timeout reaching the caller as the `io::Error` (`TimedOut` or `WouldBlock`) under `NetError::Failed` written into the delta and `client::run`'s docs; `stream_failure_keeps_its_io_error` now covers both kinds
 - [x] Fresh review, inherited from master: `Socks5Credentials::new` refuses an empty username or password (`UsernameEmpty`, `PasswordEmpty`; test `rejects_empty_fields`, failing on the old code); `http_status_code` requires the `HTTP/` prefix and exactly three ASCII digits (test `status_line_outside_the_grammar_is_malformed`, failing on the old code)
 - [ ] Live run of tests/proxy.sh (Docker), by CI's proxy-tests job once pushed
-- [ ] Fold into spec/ (client, coroutines, http-connect, socks5, packaging) and log, once landed
+- [x] Fold into spec/ (client, coroutines, http-connect, socks5, packaging) and log, once landed

@@ -6,13 +6,13 @@ status: current
 
 # Client
 
-An optional standard, blocking pump driving the proxy coroutines over any `Read + Write` stream, behind the `std` feature. This is the only layer that touches std; the crate opens no connections of its own and negotiates no TLS. The caller connects to the proxy, runs a handshake, then owns the live tunnel.
+The `client` module: the error, vocabulary token and handle every host of the handshakes uses, behind the `client` feature, and an optional standard, blocking pump driving the handshakes over any `Read + Write` stream, behind the `std` feature. The pump is the only layer that touches std; the crate opens no connections of its own and negotiates no TLS. The caller connects to the proxy, runs a handshake, then owns the live tunnel.
 
 ### Requirement: Feature gate
-The pump SHALL be gated on the `std` feature (the only feature that pulls std into the build, implying `client`), and compiled only when at least one protocol feature (`socks5` or `http`) is also enabled.
+The `client` module SHALL be gated on the `client` feature and hold `ProxyClientError`, the vocabulary token `IO` and the handle `HANDLE`. The std pump SHALL be gated on the `std` feature, the only feature that pulls std into the build, implying `client`.
 
 ### Requirement: Exact-read pump
-The pump SHALL drive a coroutine to completion, writing every `WantsWrite` in full and satisfying every `WantsRead(n)` with an exact read of `n` bytes, so on return the stream holds no buffered tunnel bytes. A stream that ends before those `n` bytes SHALL surface as the I/O error of the exact read.
+`client::run` SHALL drive a handshake to completion over any `Read + Write` stream already connected to the proxy, answering every request with it: each write in full, each read with one byte, so that on return the stream holds every byte past the handshake. A read or a write interrupted (`ErrorKind::Interrupted`) SHALL be tried again; any other failure SHALL be answered to the coroutine as `NetError::Failed`, the `io::Error` whole as its source. A socket timeout is such a failure: a read or a write passing the stream's timeout SHALL reach the caller as the `io::Error` of kind `TimedOut` (or `WouldBlock`, as Unix reports it) in the source chain of the handshake's `Net` error, never as `NetError::TimedOut`; pimalaya-stream's `proxy::timed_out` relies on it to tell a proxy handshake timing out. A stream ending before the handshake completes SHALL surface as the handshake's `Eof` error.
 
 ### Requirement: Entry points
-`connect_socks5` SHALL run a SOCKS5 handshake to a `Socks5Address` with optional `Socks5Credentials`; `connect_http` SHALL run an HTTP `CONNECT` handshake to a host and port with optional `HttpCredentials`, failing before any write when the host is invalid. Both SHALL surface failures through `ProxyClientError`, wrapping the protocol handshake error and any stream I/O error.
+`client::run(stream, coroutine)` SHALL be the std entry point, taking a handshake built with `IO` and `HANDLE` (`socks5_connect`, `http_connect`), and SHALL surface failures through `ProxyClientError`, wrapping the handshake error, which carries any stream I/O error in its source chain.
