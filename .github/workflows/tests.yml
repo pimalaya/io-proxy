@@ -21,4 +21,4 @@ jobs:
       - run: ./tests/proxy.sh
       - run: cargo test --test proxy -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
