@@ -15,7 +15,7 @@ pub mod message;
 /// Protocol version byte (`0x05`) prefixing the greeting, request and
 /// reply.
 pub(crate) const VERSION: u8 = 0x05;
-/// Version byte (`0x01`) of the RFC 1929 auth sub-negotiation — distinct
+/// Version byte (`0x01`) of the RFC 1929 auth sub-negotiation, distinct
 /// from [`VERSION`], and the classic source of interop bugs.
 pub(crate) const AUTH_VERSION: u8 = 0x01;
 /// Reserved byte, must be `0x00`.

@@ -137,11 +137,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#c7f65be2c96c041ee1c21abc1d7754c21e031704"
+
+[[package]]
 name = "io-proxy"
 version = "0.3.0"
 dependencies = [
  "base64-codec",
  "env_logger",
+ "io-free",
  "log",
  "secrecy",
  "thiserror",

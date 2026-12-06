@@ -2,14 +2,14 @@
 //! ([RFC 9110 §9.3.6]).
 //!
 //! Sends `CONNECT host:port HTTP/1.1` in authority-form and treats any
-//! `2xx` response as a live tunnel. The response head is read one byte at
-//! a time up to the blank-line terminator, so no tunnel payload (a TLS
-//! ServerHello, an IMAP/SMTP greeting) past the head is ever consumed:
-//! the socket is left positioned exactly at the tunnel start.
+//! `2xx` response as a live tunnel. The response head is consumed up to its
+//! blank-line terminator and no further, so no tunnel payload (a TLS
+//! ServerHello, an IMAP/SMTP greeting) past the head is ever consumed: it
+//! stays unread in the host's buffer, the target's first byte first.
 //!
 //! Only tunnelling is implemented; plaintext HTTP forward proxying
-//! (absolute-URI request lines) and non-Basic proxy authentication
-//! (Digest, NTLM, Negotiate) are out of scope.
+//! (absolute-URI request lines) and non-Basic proxy authentication (Digest,
+//! NTLM, Negotiate) are out of scope.
 //!
 //! [RFC 9110 §9.3.6]: https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
 
@@ -20,23 +20,30 @@ use alloc::{
 use core::{fmt, net::Ipv6Addr};
 
 use base64_codec::codec::Base64Codec;
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
+};
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
-use crate::coroutine::{ProxyCoroutine, ProxyCoroutineState, ProxyYield};
+use crate::coroutine::ProxyIo;
 
 /// Cap on the proxy response head, to bound memory against a proxy that
 /// never sends the blank-line terminator.
 const MAX_HEAD_SIZE: usize = 64 * 1024;
 
+/// The blank line ending the response head.
+const HEAD_END: &[u8] = b"\r\n\r\n";
+
 /// Failure causes during the HTTP `CONNECT` handshake.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error)]
 pub enum HttpConnectError {
     /// The target host is not a registered name or an IP literal.
     #[error("HTTP CONNECT failed: invalid target host")]
     InvalidHost,
-    /// The stream reached EOF before the response head was complete.
+    /// The stream ended before the response head was complete.
     #[error("HTTP CONNECT failed: reached unexpected EOF")]
     Eof,
     /// The proxy refused the tunnel with a non-2xx status.
@@ -48,6 +55,20 @@ pub enum HttpConnectError {
     /// The response head exceeded the internal cap without terminating.
     #[error("HTTP CONNECT failed: proxy response head too large")]
     HeadTooLarge,
+    /// The host failed a read or a write.
+    #[error("HTTP CONNECT failed: network request failed")]
+    Net(#[source] NetError),
+}
+
+impl From<NetError> for HttpConnectError {
+    /// The end of the stream is the handshake's [`Self::Eof`]; any other
+    /// failure of the host is [`Self::Net`].
+    fn from(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
 }
 
 /// `Proxy-Authorization: Basic` credentials ([RFC 7617]).
@@ -72,10 +93,15 @@ impl HttpCredentials {
     }
 
     /// Renders the `Proxy-Authorization` header value: `Basic <base64>`.
+    ///
+    /// The `user:password` pair is built with its exact capacity, so the
+    /// [`SecretString`] takes its buffer as is: neither a push nor the
+    /// shrink to a boxed `str` reallocates it, which would leave an
+    /// unzeroized copy of the password behind. The base64 alphabet is
+    /// ASCII, so the value is always UTF-8.
     fn header_value(&self) -> String {
         let password = self.password.expose_secret();
 
-        // NOTE: the exact capacity lets the secret box take the buffer as is.
         let mut pair = String::with_capacity(self.username.len() + 1 + password.len());
         pair.push_str(&self.username);
         pair.push(':');
@@ -84,7 +110,6 @@ impl HttpCredentials {
 
         let mut value = b"Basic ".to_vec();
         Base64Codec::default().encode_vec(pair.expose_secret().as_bytes(), &mut value);
-        // NOTE: the base64 alphabet is ASCII, so this never falls back.
         String::from_utf8(value).unwrap_or_default()
     }
 }
@@ -98,135 +123,122 @@ impl fmt::Debug for HttpCredentials {
     }
 }
 
-/// Handshake step.
-#[derive(Debug)]
-enum State {
-    /// Emit the `CONNECT` request.
-    SendRequest,
-    /// Read the response head, one byte at a time, up to `\r\n\r\n`.
-    ReadHead,
-    /// Handshake complete.
-    Done,
-}
+/// Runs the HTTP `CONNECT` handshake on `handle`, a stream open to the
+/// proxy, tunnelling to `host:port` and sending `Proxy-Authorization:
+/// Basic` when `credentials` are given.
+///
+/// The host is a registered name or an IP literal ([RFC 3986 §3.2.2]); an
+/// IPv6 literal is bracketed when it is not already. Any other host fails
+/// with [`HttpConnectError::InvalidHost`] before anything is written.
+///
+/// The response head is bounded to 64 KiB. A host failing a read or a write
+/// fails the handshake at once with [`HttpConnectError::Net`], an
+/// interruption included: the stream is then mid-handshake, to be closed.
+///
+/// [RFC 3986 §3.2.2]: https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2
+pub async fn http_connect<V: ProxyIo>(
+    io: Io<V>,
+    handle: Handle,
+    host: &str,
+    port: u16,
+    credentials: Option<&HttpCredentials>,
+) -> Result<(), HttpConnectError> {
+    let authority = http_authority(host, port)?;
 
-/// I/O-free HTTP `CONNECT` handshake coroutine.
-#[derive(Debug)]
-pub struct HttpConnect {
-    authority: String,
-    credentials: Option<HttpCredentials>,
-    head: Vec<u8>,
-    state: State,
-}
+    debug!("run http connect handshake");
 
-impl HttpConnect {
-    /// Creates a coroutine tunnelling to `host:port`, sending
-    /// `Proxy-Authorization: Basic` when `credentials` are provided.
-    ///
-    /// The host is a registered name or an IP literal ([RFC 3986 §3.2.2]);
-    /// an IPv6 literal is bracketed when it is not already.
-    ///
-    /// [RFC 3986 §3.2.2]: https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2
-    pub fn new(
-        host: &str,
-        port: u16,
-        credentials: Option<HttpCredentials>,
-    ) -> Result<Self, HttpConnectError> {
-        let literal = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'));
+    trace!("requesting connect tunnel");
+    io.write_owned(handle, http_request(&authority, credentials))
+        .await?;
 
-        let authority = if host.parse::<Ipv6Addr>().is_ok() {
-            format!("[{host}]:{port}")
-        } else if literal.is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok()) || is_reg_name(host) {
-            format!("{host}:{port}")
-        } else {
-            return Err(HttpConnectError::InvalidHost);
-        };
+    let mut scanned: usize = 0;
+    let code = io
+        .read_until(handle, |mut view| {
+            let data = view.data();
+            let head = &data[..data.len().min(MAX_HEAD_SIZE + 1)];
+            let from = scanned.saturating_sub(HEAD_END.len() - 1);
+            let end = head[from..]
+                .windows(HEAD_END.len())
+                .position(|window| window == HEAD_END);
 
-        debug!("prepare http connect handshake");
-        Ok(Self {
-            authority,
-            credentials,
-            head: Vec::new(),
-            state: State::SendRequest,
+            match end {
+                Some(i) => {
+                    let end = from + i + HEAD_END.len();
+                    let code = http_status_code(&data[..end]);
+                    view.consume(end);
+                    Some(code)
+                }
+                None if data.len() > MAX_HEAD_SIZE => Some(Err(HttpConnectError::HeadTooLarge)),
+                None => {
+                    scanned = head.len();
+                    None
+                }
+            }
         })
+        .await??;
+
+    trace!("status: {code}");
+
+    if !(200..300).contains(&code) {
+        return Err(HttpConnectError::Refused(code));
     }
 
-    /// Renders the authority-form `CONNECT` request.
-    fn request(&self) -> Vec<u8> {
-        let authority = &self.authority;
-        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    debug!("http tunnel established");
+    Ok(())
+}
 
-        if let Some(credentials) = &self.credentials {
-            request.push_str("Proxy-Authorization: ");
-            request.push_str(&credentials.header_value());
-            request.push_str("\r\n");
-        }
+/// The authority-form target of `host:port`, an IPv6 literal between
+/// brackets.
+fn http_authority(host: &str, port: u16) -> Result<String, HttpConnectError> {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'));
 
-        request.push_str("\r\n");
-        request.into_bytes()
-    }
-
-    /// Parses the status code from the accumulated head's first line.
-    fn status_code(&self) -> Result<u16, HttpConnectError> {
-        let head = String::from_utf8_lossy(&self.head);
-        let line = head.lines().next().unwrap_or_default();
-        line.split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or(HttpConnectError::MalformedStatus)
+    if host.parse::<Ipv6Addr>().is_ok() {
+        Ok(format!("[{host}]:{port}"))
+    } else if literal.is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok()) || is_reg_name(host) {
+        Ok(format!("{host}:{port}"))
+    } else {
+        Err(HttpConnectError::InvalidHost)
     }
 }
 
-impl ProxyCoroutine for HttpConnect {
-    type Yield = ProxyYield;
-    type Return = Result<(), HttpConnectError>;
+/// Renders the authority-form `CONNECT` request.
+fn http_request(authority: &str, credentials: Option<&HttpCredentials>) -> Vec<u8> {
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> ProxyCoroutineState<Self::Yield, Self::Return> {
-        use ProxyCoroutineState::{Complete, Yielded};
+    if let Some(credentials) = credentials {
+        request.push_str("Proxy-Authorization: ");
+        request.push_str(&credentials.header_value());
+        request.push_str("\r\n");
+    }
 
-        match self.state {
-            State::SendRequest => {
-                trace!("requesting connect tunnel");
-                self.state = State::ReadHead;
-                Yielded(ProxyYield::WantsWrite(self.request()))
-            }
+    request.push_str("\r\n");
+    request.into_bytes()
+}
 
-            State::ReadHead => {
-                match arg {
-                    Some([]) => {
-                        self.state = State::Done;
-                        return Complete(Err(HttpConnectError::Eof));
-                    }
-                    Some(data) => self.head.extend_from_slice(data),
-                    None => {}
-                }
+/// Parses the status code from the first line of the response `head`: a
+/// version starting with `HTTP/`, then exactly three ASCII digits ([RFC
+/// 9112 §4]).
+///
+/// [RFC 9112 §4]: https://www.rfc-editor.org/rfc/rfc9112#section-4
+fn http_status_code(head: &[u8]) -> Result<u16, HttpConnectError> {
+    let head = String::from_utf8_lossy(head);
+    let line = head.lines().next().unwrap_or_default();
+    let mut words = line.split_whitespace();
 
-                if self.head.ends_with(b"\r\n\r\n") {
-                    self.state = State::Done;
-                    let code = match self.status_code() {
-                        Ok(code) => code,
-                        Err(err) => return Complete(Err(err)),
-                    };
-                    if (200..300).contains(&code) {
-                        debug!("http tunnel established");
-                        return Complete(Ok(()));
-                    }
-                    return Complete(Err(HttpConnectError::Refused(code)));
-                }
+    if !words
+        .next()
+        .is_some_and(|version| version.starts_with("HTTP/"))
+    {
+        return Err(HttpConnectError::MalformedStatus);
+    }
 
-                if self.head.len() > MAX_HEAD_SIZE {
-                    self.state = State::Done;
-                    return Complete(Err(HttpConnectError::HeadTooLarge));
-                }
-
-                // one byte at a time so the terminator is never overshot
-                // into tunnel payload
-                Yielded(ProxyYield::WantsRead(1))
-            }
-
-            State::Done => panic!("HttpConnect resumed after completion"),
+    match words.next() {
+        Some(code) if code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_digit()) => {
+            code.parse().map_err(|_| HttpConnectError::MalformedStatus)
         }
+        _ => Err(HttpConnectError::MalformedStatus),
     }
 }
 
@@ -252,93 +264,121 @@ fn is_reg_name(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use alloc::string::String;
 
-    fn wants_write(cor: &mut HttpConnect, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Yielded(ProxyYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
+    use io_free::{io::Io, net::NetError};
+    use secrecy::SecretString;
 
-    fn complete_ok(cor: &mut HttpConnect, arg: Option<&[u8]>) {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
+    use crate::{
+        coroutine::{
+            Proxy,
+            script::{HANDLE, Step::*, run, script},
+        },
+        http::connect::*,
+    };
 
-    fn complete_err(cor: &mut HttpConnect, arg: Option<&[u8]>) -> HttpConnectError {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    const IO: Io<Proxy> = Io::new();
+
+    const REQUEST: &[u8] = b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\n\r\n";
 
     #[test]
     fn request_authority_form_no_auth() {
-        let mut cor = HttpConnect::new("imap.example.com", 993, None).unwrap();
-        let req = wants_write(&mut cor, None);
-        assert_eq!(
-            req,
-            b"CONNECT imap.example.com:993 HTTP/1.1\r\nHost: imap.example.com:993\r\n\r\n"
-        );
+        let steps = [
+            Write(b"CONNECT imap.example.com:993 HTTP/1.1\r\nHost: imap.example.com:993\r\n\r\n"),
+            Read(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+        ];
+
+        let connect = http_connect(IO, HANDLE, "imap.example.com", 993, None);
+        script(connect, &steps).unwrap();
     }
 
     #[test]
     fn request_includes_basic_auth() {
-        let creds = HttpCredentials::new("user", SecretString::from("pass"));
-        let mut cor = HttpConnect::new("h", 1, Some(creds)).unwrap();
-        let req = wants_write(&mut cor, None);
-        let req = String::from_utf8(req).unwrap();
-        // base64("user:pass") = dXNlcjpwYXNz
-        assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        let credentials = HttpCredentials::new("user", SecretString::from("pass"));
+        let steps = [
+            Write(b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"),
+            Read(b"HTTP/1.1 200 OK\r\n\r\n"),
+        ];
 
-        let creds = HttpCredentials::new("a", SecretString::from("b1"));
-        let mut cor = HttpConnect::new("h", 1, Some(creds)).unwrap();
-        let req = wants_write(&mut cor, None);
-        let req = String::from_utf8(req).unwrap();
-        // base64("a:b1") = YTpiMQ==
-        assert!(req.contains("Proxy-Authorization: Basic YTpiMQ==\r\n"));
+        let connect = http_connect(IO, HANDLE, "h", 1, Some(&credentials));
+        script(connect, &steps).unwrap();
+
+        let credentials = HttpCredentials::new("a", SecretString::from("b1"));
+        let steps = [
+            Write(
+                b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic YTpiMQ==\r\n\r\n",
+            ),
+            Read(b"HTTP/1.1 200 OK\r\n\r\n"),
+        ];
+
+        let connect = http_connect(IO, HANDLE, "h", 1, Some(&credentials));
+        script(connect, &steps).unwrap();
     }
 
     #[test]
     fn established_on_2xx() {
-        let mut cor = HttpConnect::new("h", 1, None).unwrap();
-        wants_write(&mut cor, None);
-        // request WantsRead(1) first; feeding the whole head at once still
-        // completes because the coroutine scans for the terminator.
-        assert!(matches!(
-            cor.resume(None),
-            ProxyCoroutineState::Yielded(ProxyYield::WantsRead(1))
-        ));
-        complete_ok(
-            &mut cor,
-            Some(b"HTTP/1.1 200 Connection established\r\n\r\n"),
-        );
+        let steps = [
+            Write(REQUEST),
+            Read(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+        ];
+
+        script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap();
     }
 
     #[test]
     fn accepts_http10_and_bare_200() {
-        let mut cor = HttpConnect::new("h", 1, None).unwrap();
-        wants_write(&mut cor, None);
-        complete_ok(&mut cor, Some(b"HTTP/1.0 200 OK\r\n\r\n"));
+        let steps = [Write(REQUEST), Read(b"HTTP/1.0 200 OK\r\n\r\n")];
+
+        script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap();
     }
 
     #[test]
     fn refused_on_non_2xx() {
-        let mut cor = HttpConnect::new("h", 1, None).unwrap();
-        wants_write(&mut cor, None);
-        let err = complete_err(&mut cor, Some(b"HTTP/1.1 403 Forbidden\r\n\r\n"));
-        assert_eq!(err, HttpConnectError::Refused(403));
+        let steps = [Write(REQUEST), Read(b"HTTP/1.1 403 Forbidden\r\n\r\n")];
+
+        let err = script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap_err();
+
+        assert!(matches!(err, HttpConnectError::Refused(403)), "got {err:?}");
     }
 
     #[test]
     fn malformed_status_line() {
-        let mut cor = HttpConnect::new("h", 1, None).unwrap();
-        wants_write(&mut cor, None);
-        let err = complete_err(&mut cor, Some(b"garbage-without-code\r\n\r\n"));
-        assert_eq!(err, HttpConnectError::MalformedStatus);
+        let steps = [Write(REQUEST), Read(b"garbage-without-code\r\n\r\n")];
+
+        let err = script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, HttpConnectError::MalformedStatus),
+            "got {err:?}"
+        );
+    }
+
+    /// The status line is `HTTP/`, a version, then exactly three digits
+    /// ([RFC 9112 §4]).
+    ///
+    /// [RFC 9112 §4]: https://www.rfc-editor.org/rfc/rfc9112#section-4
+    #[test]
+    fn status_line_outside_the_grammar_is_malformed() {
+        let heads: [&[u8]; 6] = [
+            b"XTTP/1.1 200 OK\r\n\r\n",
+            b"200 OK\r\n\r\n",
+            b"HTTP/1.1 +200 OK\r\n\r\n",
+            b"HTTP/1.1 0200 OK\r\n\r\n",
+            b"HTTP/1.1 20 OK\r\n\r\n",
+            b"HTTP/1.1 2000 OK\r\n\r\n",
+        ];
+
+        for head in heads {
+            let steps = [Write(REQUEST), Read(head)];
+
+            let err = script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap_err();
+
+            assert!(
+                matches!(err, HttpConnectError::MalformedStatus),
+                "head: {:?}, got {err:?}",
+                String::from_utf8_lossy(head)
+            );
+        }
     }
 
     #[test]
@@ -352,12 +392,12 @@ mod tests {
     #[test]
     fn ipv6_host_is_bracketed() {
         for host in ["2001:db8::1", "[2001:db8::1]"] {
-            let mut cor = HttpConnect::new(host, 443, None).unwrap();
-            let req = wants_write(&mut cor, None);
-            assert_eq!(
-                String::from_utf8(req).unwrap(),
-                "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
-            );
+            let steps = [
+                Write(b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"),
+                Read(b"HTTP/1.1 200 OK\r\n\r\n"),
+            ];
+
+            script(http_connect(IO, HANDLE, host, 443, None), &steps).unwrap();
         }
     }
 
@@ -378,26 +418,106 @@ mod tests {
         ];
 
         for host in hosts {
-            let err = HttpConnect::new(host, 1, None).unwrap_err();
-            assert_eq!(err, HttpConnectError::InvalidHost, "host: {host:?}");
+            let err = script(http_connect(IO, HANDLE, host, 1, None), &[]).unwrap_err();
+
+            assert!(
+                matches!(err, HttpConnectError::InvalidHost),
+                "host: {host:?}, got {err:?}"
+            );
         }
     }
 
     #[test]
     fn eof_in_head_returns_eof() {
-        let mut cor = HttpConnect::new("h", 1, None).unwrap();
-        wants_write(&mut cor, None);
-        let err = complete_err(&mut cor, Some(b""));
-        assert_eq!(err, HttpConnectError::Eof);
+        let steps = [Write(REQUEST), Read(b"")];
+
+        let err = script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap_err();
+
+        assert!(matches!(err, HttpConnectError::Eof), "got {err:?}");
     }
 
+    /// The head ends at its first blank line, whatever the reads: one split
+    /// across reads completes, and what follows it in the same read stays
+    /// unread for whatever runs next on the stream.
     #[test]
-    fn debug_omits_credentials() {
-        let creds = HttpCredentials::new("user", SecretString::from("pass"));
-        let cor = HttpConnect::new("h", 1, Some(creds)).unwrap();
-        let rendered = format!("{cor:?}");
-        let encoded = format!("{:?}", b"dXNlcjpwYXNz");
-        let encoded = encoded.trim_matches(['[', ']']);
-        assert!(!rendered.contains(encoded), "debug: {rendered}");
+    fn bytes_past_the_head_stay_unread() {
+        let steps = [
+            Write(REQUEST),
+            Read(b"HTTP/1.1 200 OK\r\nVia: p\r"),
+            Read(b"\n\r"),
+            Read(b"\n* OK IMAP ready\r\n\r\n"),
+        ];
+
+        let run = run(http_connect(IO, HANDLE, "h", 1, None), &steps);
+
+        run.output.unwrap();
+        assert_eq!(run.unread, b"* OK IMAP ready\r\n\r\n");
+    }
+
+    /// The status comes from the head alone, never from the tunnel bytes
+    /// read with it.
+    #[test]
+    fn status_is_read_from_the_head_only() {
+        let steps = [
+            Write(REQUEST),
+            Read(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"),
+        ];
+
+        let run = run(http_connect(IO, HANDLE, "h", 1, None), &steps);
+
+        let err = run.output.unwrap_err();
+        assert!(matches!(err, HttpConnectError::Refused(407)), "got {err:?}");
+        assert_eq!(run.unread, b"HTTP/1.1 200 OK\r\n\r\n");
+    }
+
+    /// A proxy never ending its head fails once it passes 64 KiB, the
+    /// bytes it sent left unread.
+    #[test]
+    fn endless_head_is_too_large() {
+        let line = [b'x'; 1000];
+        let steps = [Write(REQUEST), ReadForever(&line)];
+
+        let run = run(http_connect(IO, HANDLE, "h", 1, None), &steps);
+
+        let err = run.output.unwrap_err();
+        assert!(matches!(err, HttpConnectError::HeadTooLarge), "got {err:?}");
+        assert!(run.unread.len() > MAX_HEAD_SIZE);
+    }
+
+    /// The bound is master's, byte for byte: a head whose blank line ends
+    /// at byte 64 KiB + 1 is taken, one byte more is too large, whatever
+    /// follows in the same read.
+    #[test]
+    fn head_bound_is_exact() {
+        let mut taken = String::from("HTTP/1.1 200 OK\r\nX: ");
+        let fill = MAX_HEAD_SIZE + 1 - taken.len() - HEAD_END.len();
+        taken.extend(core::iter::repeat_n('y', fill));
+        taken.push_str("\r\n\r\ntunnel");
+
+        let steps = [Write(REQUEST), Read(taken.as_bytes())];
+        let run = run(http_connect(IO, HANDLE, "h", 1, None), &steps);
+        run.output.unwrap();
+        assert_eq!(run.unread, b"tunnel");
+
+        let mut refused = String::from("HTTP/1.1 200 OK\r\nX: y");
+        refused.extend(core::iter::repeat_n('y', fill));
+        refused.push_str("\r\n\r\n");
+
+        let steps = [Write(REQUEST), Read(refused.as_bytes())];
+        let err = script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap_err();
+        assert!(matches!(err, HttpConnectError::HeadTooLarge), "got {err:?}");
+    }
+
+    /// A host failing a read ends the handshake at once with its error.
+    #[test]
+    fn failed_read_returns_net_error() {
+        let steps = [Write(REQUEST), Fail(NetError::Interrupted)];
+
+        let err = script(http_connect(IO, HANDLE, "h", 1, None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, HttpConnectError::Net(NetError::Interrupted)),
+            "got {err:?}"
+        );
     }
 }

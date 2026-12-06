@@ -1,5 +1,6 @@
-//! Tunnel a TCP connection through a SOCKS5 proxy, then print whatever
-//! the target sends back.
+//! Tunnel a TCP connection through a SOCKS5 proxy, then send a trivial
+//! request over the tunnel, which starts at the target's first byte, and
+//! print the first chunk of the reply.
 //!
 //! Bring a SOCKS5 proxy up first (for example the one spawned by
 //! tests/proxy.sh on 127.0.0.1:1080), then:
@@ -12,9 +13,13 @@ use std::{
     env,
     io::{Read, Write},
     net::TcpStream,
+    time::Duration,
 };
 
-use io_proxy::{client::connect_socks5, socks::v5::address::Socks5Address};
+use io_proxy::{
+    client::{HANDLE, IO, run},
+    socks::v5::{address::Socks5Address, connect::socks5_connect},
+};
 
 fn main() {
     env_logger::init();
@@ -29,11 +34,16 @@ fn main() {
         .expect("target port");
 
     let mut stream = TcpStream::connect(&proxy).expect("connect to proxy");
-    let target = Socks5Address::new(&host, port).expect("build target address");
-    connect_socks5(&mut stream, target, None).expect("socks5 handshake");
+    let timeout = Some(Duration::from_secs(60));
+    stream.set_read_timeout(timeout).expect("set read timeout");
+    stream
+        .set_write_timeout(timeout)
+        .expect("set write timeout");
 
-    // the tunnel is now live and positioned at the target's first byte;
-    // send a trivial request and print the first chunk of the reply.
+    let target = Socks5Address::new(&host, port).expect("build target address");
+    let connect = socks5_connect(IO, HANDLE, &target, None);
+    run(&mut stream, connect).expect("socks5 handshake");
+
     let request = format!("GET / HTTP/1.0\r\nHost: {host}\r\n\r\n");
     stream.write_all(request.as_bytes()).expect("write request");
 

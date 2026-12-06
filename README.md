@@ -4,7 +4,7 @@ Proxy client library for Rust
 
 This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole proxy handshake logic, usable anywhere (`client` feature, implied by the `socks5` and `http` protocol features)
+- Low-level **I/O-free** coroutines: no_std `async fn` handshakes on [io-free](https://github.com/pimalaya/io-free), asking their host to read and write a stream it opened to the proxy, usable anywhere (`client` feature, implied by the `socks5` and `http` protocol features)
 - Mid-level **light client**: a standard, blocking pump driving a handshake over a stream you opened yourself (`std` feature)
 
 There is no full client with connection and TLS handling: the crate never opens a socket. It tunnels a stream you already hold, and any TLS negotiation happens on top of the established tunnel afterwards.
@@ -23,7 +23,7 @@ There is no full client with connection and TLS handling: the crate never opens 
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines with no sockets and no async runtime, resumable from any blocking, async or in-memory test harness.
+- **I/O-free coroutines**: no_std `async fn` handshakes on io-free with no sockets and no async runtime, pumped by any blocking, async or in-memory test host.
 - **SOCKS5 tunnelling**: open a tunnel through a SOCKS5 proxy, with the proxy resolving the target hostname, optionally authenticating with a username and password.
 - **HTTP CONNECT tunnelling**: open a tunnel through an HTTP proxy, optionally authenticating with a Basic proxy authorization.
 - **No over-read guarantee**: the handshake stops exactly at the tunnel boundary, leaving the socket positioned on the target's first byte, ready for a TLS handshake or a plaintext protocol.
@@ -49,7 +49,7 @@ There is no full client with connection and TLS handling: the crate never opens 
 
 ## Usage
 
-The whole API is documented on [docs.rs](https://docs.rs/io-proxy/latest/io_proxy), including runnable snippets for every coroutine and the client pump.
+The whole API is documented on [docs.rs](https://docs.rs/io-proxy/latest/io_proxy), including runnable snippets for every coroutine and the std pump.
 
 ## Examples
 

@@ -1,21 +1,25 @@
 //! I/O-free coroutine running the SOCKS5 client `CONNECT` handshake
 //! ([RFC 1928] method negotiation + request/reply, [RFC 1929] auth).
 //!
-//! On success the tunnel to the target is open and the socket is
-//! positioned exactly at its first byte — the coroutine reads each
-//! length-framed message with an exact byte count, so nothing past the
-//! reply is ever consumed.
+//! On success the tunnel to the target is open. The coroutine consumes each
+//! length-framed message by its exact length, the bound address of the
+//! reply included, so the bytes past the reply stay unread in the host's
+//! buffer, the target's first byte first.
 //!
 //! [RFC 1928]: https://www.rfc-editor.org/rfc/rfc1928
 //! [RFC 1929]: https://www.rfc-editor.org/rfc/rfc1929
 
 use alloc::vec::Vec;
 
+use io_free::{
+    io::Io,
+    net::{Handle, NetError},
+};
 use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::{ProxyCoroutine, ProxyCoroutineState, ProxyYield},
+    coroutine::ProxyIo,
     socks::v5::{
         ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTH_VERSION, CMD_CONNECT, METHOD_NO_ACCEPTABLE,
         METHOD_NO_AUTH, METHOD_USER_PASS, RSV, VERSION, address::Socks5Address,
@@ -24,7 +28,7 @@ use crate::{
 };
 
 /// Failure causes during the SOCKS5 `CONNECT` handshake.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error)]
 pub enum Socks5ConnectError {
     /// The proxy replied with a SOCKS version other than `0x05`.
     #[error("SOCKS5 connect failed: proxy returned version {0:#04x}, expected 0x05")]
@@ -57,389 +61,521 @@ pub enum Socks5ConnectError {
     /// The proxy reply used an address type the client cannot parse.
     #[error("SOCKS5 connect failed: proxy returned unknown address type {0:#04x}")]
     UnknownAddressType(u8),
-    /// A read did not carry the byte count its framing requires (a
-    /// misbehaving pump).
-    #[error("SOCKS5 connect failed: proxy sent a malformed or truncated message")]
-    Malformed,
-    /// The stream reached EOF before the handshake was complete.
+    /// The stream ended before the handshake was complete.
     #[error("SOCKS5 connect failed: reached unexpected EOF")]
     Eof,
+    /// The host failed a read or a write.
+    #[error("SOCKS5 connect failed: network request failed")]
+    Net(#[source] NetError),
 }
 
-/// Handshake step; each read step yields [`ProxyYield::WantsRead`] with an
-/// exact length, then consumes exactly those bytes on the next resume.
-#[derive(Debug)]
-enum State {
-    /// Emit the method-negotiation greeting.
-    Greet,
-    /// Read the 2-byte method selection.
-    Method,
-    /// Emit the username/password sub-negotiation.
-    Auth,
-    /// Read the 2-byte auth status.
-    AuthStatus,
-    /// Emit the `CONNECT` request.
-    Request,
-    /// Read the 4-byte reply head (`VER REP RSV ATYP`).
-    ReplyHead,
-    /// Read the 1-byte domain length of a domain-typed bound address.
-    ReplyDomainLen,
-    /// Read the remaining `n` bytes of `BND.ADDR` + `BND.PORT`.
-    ReplyTail(usize),
-    /// Handshake complete.
-    Done,
-}
-
-/// I/O-free SOCKS5 `CONNECT` handshake coroutine.
-#[derive(Debug)]
-pub struct Socks5Connect {
-    target: Socks5Address,
-    credentials: Option<Socks5Credentials>,
-    state: State,
-}
-
-impl Socks5Connect {
-    /// Creates a coroutine that tunnels to `target`, authenticating with
-    /// `credentials` if the proxy requests username/password.
-    pub fn new(target: Socks5Address, credentials: Option<Socks5Credentials>) -> Self {
-        debug!("prepare socks5 connect handshake");
-        Self {
-            target,
-            credentials,
-            state: State::Greet,
+impl From<NetError> for Socks5ConnectError {
+    /// The end of the stream is the handshake's [`Self::Eof`]; any other
+    /// failure of the host is [`Self::Net`].
+    fn from(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
         }
     }
-
-    /// `VER | NMETHODS | METHODS`: offer no-auth, plus username/password
-    /// when credentials are available.
-    fn greeting(&self) -> Vec<u8> {
-        if self.credentials.is_some() {
-            vec![VERSION, 2, METHOD_NO_AUTH, METHOD_USER_PASS]
-        } else {
-            vec![VERSION, 1, METHOD_NO_AUTH]
-        }
-    }
-
-    /// `VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT`.
-    fn request(&self) -> Vec<u8> {
-        let mut out = vec![VERSION, CMD_CONNECT, RSV];
-        self.target.encode_into(&mut out);
-        out
-    }
 }
 
-impl ProxyCoroutine for Socks5Connect {
-    type Yield = ProxyYield;
-    type Return = Result<(), Socks5ConnectError>;
+/// Runs the SOCKS5 `CONNECT` handshake on `handle`, a stream open to the
+/// proxy, tunnelling to `target` and authenticating with `credentials` if
+/// the proxy asks for username/password.
+///
+/// It offers the no-authentication method, plus username/password when
+/// `credentials` are given, and consumes the reply's bound address whole
+/// before reporting the tunnel open. A host failing a read or a write fails
+/// the handshake at once with [`Socks5ConnectError::Net`], an interruption
+/// included: the stream is then mid-handshake, to be closed.
+pub async fn socks5_connect<V: ProxyIo>(
+    io: Io<V>,
+    handle: Handle,
+    target: &Socks5Address,
+    credentials: Option<&Socks5Credentials>,
+) -> Result<(), Socks5ConnectError> {
+    debug!("run socks5 connect handshake");
 
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> ProxyCoroutineState<Self::Yield, Self::Return> {
-        use ProxyCoroutineState::{Complete, Yielded};
+    trace!("offering method negotiation");
+    io.write_owned(handle, socks5_greeting(credentials.is_some()))
+        .await?;
 
-        if matches!(arg, Some([])) && !matches!(self.state, State::Done) {
-            return Complete(Err(Socks5ConnectError::Eof));
+    let [version, method] = socks5_read::<V, 2>(io, handle).await?;
+
+    if version != VERSION {
+        return Err(Socks5ConnectError::UnexpectedVersion(version));
+    }
+
+    match method {
+        METHOD_NO_AUTH => {
+            trace!("proxy selected no-auth");
         }
+        METHOD_USER_PASS => {
+            let Some(credentials) = credentials else {
+                return Err(Socks5ConnectError::AuthRequired);
+            };
 
-        loop {
-            match self.state {
-                State::Greet => {
-                    trace!("offering method negotiation");
-                    self.state = State::Method;
-                    return Yielded(ProxyYield::WantsWrite(self.greeting()));
-                }
+            trace!("proxy selected username/password auth");
+            io.write_owned(handle, credentials.encode()).await?;
 
-                State::Method => {
-                    let Some(data) = arg.take() else {
-                        return Yielded(ProxyYield::WantsRead(2));
-                    };
-                    let &[version, method] = data else {
-                        return Complete(Err(Socks5ConnectError::Malformed));
-                    };
-                    if version != VERSION {
-                        return Complete(Err(Socks5ConnectError::UnexpectedVersion(version)));
-                    }
-                    match method {
-                        METHOD_NO_AUTH => {
-                            trace!("proxy selected no-auth");
-                            self.state = State::Request;
-                        }
-                        METHOD_USER_PASS => {
-                            if self.credentials.is_none() {
-                                return Complete(Err(Socks5ConnectError::AuthRequired));
-                            }
-                            trace!("proxy selected username/password auth");
-                            self.state = State::Auth;
-                        }
-                        METHOD_NO_ACCEPTABLE => {
-                            return Complete(Err(Socks5ConnectError::NoAcceptableAuthMethod));
-                        }
-                        other => {
-                            return Complete(Err(Socks5ConnectError::UnsupportedAuthMethod(other)));
-                        }
-                    }
-                }
+            let [version, status] = socks5_read::<V, 2>(io, handle).await?;
 
-                State::Auth => {
-                    // NOTE: only reached with credentials present.
-                    let bytes = self
-                        .credentials
-                        .as_ref()
-                        .expect("credentials present in Auth state")
-                        .encode();
-                    self.state = State::AuthStatus;
-                    return Yielded(ProxyYield::WantsWrite(bytes));
-                }
-
-                State::AuthStatus => {
-                    let Some(data) = arg.take() else {
-                        return Yielded(ProxyYield::WantsRead(2));
-                    };
-                    let &[version, status] = data else {
-                        return Complete(Err(Socks5ConnectError::Malformed));
-                    };
-                    if version != AUTH_VERSION {
-                        return Complete(Err(Socks5ConnectError::UnexpectedAuthVersion(version)));
-                    }
-                    if status != 0 {
-                        return Complete(Err(Socks5ConnectError::AuthRejected));
-                    }
-                    trace!("username/password auth accepted");
-                    self.state = State::Request;
-                }
-
-                State::Request => {
-                    trace!("requesting connect to target");
-                    self.state = State::ReplyHead;
-                    return Yielded(ProxyYield::WantsWrite(self.request()));
-                }
-
-                State::ReplyHead => {
-                    let Some(data) = arg.take() else {
-                        return Yielded(ProxyYield::WantsRead(4));
-                    };
-                    let &[version, rep, _rsv, atyp] = data else {
-                        return Complete(Err(Socks5ConnectError::Malformed));
-                    };
-                    if version != VERSION {
-                        return Complete(Err(Socks5ConnectError::UnexpectedVersion(version)));
-                    }
-                    if rep != 0 {
-                        let err = match Socks5Reply::from_u8(rep) {
-                            Some(reply) => Socks5ConnectError::Reply(reply),
-                            None => Socks5ConnectError::UnknownReply(rep),
-                        };
-                        return Complete(Err(err));
-                    }
-                    // consume the bound address so the socket is left at
-                    // the tunnel start; its value is not needed
-                    match atyp {
-                        ATYP_IPV4 => self.state = State::ReplyTail(4 + 2),
-                        ATYP_IPV6 => self.state = State::ReplyTail(16 + 2),
-                        ATYP_DOMAIN => self.state = State::ReplyDomainLen,
-                        other => {
-                            return Complete(Err(Socks5ConnectError::UnknownAddressType(other)));
-                        }
-                    }
-                }
-
-                State::ReplyDomainLen => {
-                    let Some(data) = arg.take() else {
-                        return Yielded(ProxyYield::WantsRead(1));
-                    };
-                    let &[len] = data else {
-                        return Complete(Err(Socks5ConnectError::Malformed));
-                    };
-                    self.state = State::ReplyTail(len as usize + 2);
-                }
-
-                State::ReplyTail(n) => {
-                    let Some(data) = arg.take() else {
-                        return Yielded(ProxyYield::WantsRead(n));
-                    };
-                    if data.len() != n {
-                        return Complete(Err(Socks5ConnectError::Malformed));
-                    }
-                    debug!("socks5 tunnel established");
-                    self.state = State::Done;
-                    return Complete(Ok(()));
-                }
-
-                State::Done => panic!("Socks5Connect resumed after completion"),
+            if version != AUTH_VERSION {
+                return Err(Socks5ConnectError::UnexpectedAuthVersion(version));
             }
+
+            if status != 0 {
+                return Err(Socks5ConnectError::AuthRejected);
+            }
+
+            trace!("username/password auth accepted");
+        }
+        METHOD_NO_ACCEPTABLE => {
+            return Err(Socks5ConnectError::NoAcceptableAuthMethod);
+        }
+        other => {
+            return Err(Socks5ConnectError::UnsupportedAuthMethod(other));
         }
     }
+
+    trace!("requesting connect to target");
+    io.write_owned(handle, socks5_request(target)).await?;
+
+    let [version, rep, _rsv, atyp] = socks5_read::<V, 4>(io, handle).await?;
+
+    if version != VERSION {
+        return Err(Socks5ConnectError::UnexpectedVersion(version));
+    }
+
+    if rep != 0 {
+        return Err(match Socks5Reply::from_u8(rep) {
+            Some(reply) => Socks5ConnectError::Reply(reply),
+            None => Socks5ConnectError::UnknownReply(rep),
+        });
+    }
+
+    let tail = match atyp {
+        ATYP_IPV4 => 4 + 2,
+        ATYP_IPV6 => 16 + 2,
+        ATYP_DOMAIN => {
+            let [len] = socks5_read::<V, 1>(io, handle).await?;
+            len as usize + 2
+        }
+        other => {
+            return Err(Socks5ConnectError::UnknownAddressType(other));
+        }
+    };
+
+    socks5_skip(io, handle, tail).await?;
+
+    debug!("socks5 tunnel established");
+    Ok(())
+}
+
+/// `VER | NMETHODS | METHODS`: offer no-auth, plus username/password when
+/// credentials are available.
+fn socks5_greeting(user_pass: bool) -> Vec<u8> {
+    if user_pass {
+        vec![VERSION, 2, METHOD_NO_AUTH, METHOD_USER_PASS]
+    } else {
+        vec![VERSION, 1, METHOD_NO_AUTH]
+    }
+}
+
+/// `VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT`.
+fn socks5_request(target: &Socks5Address) -> Vec<u8> {
+    let mut out = vec![VERSION, CMD_CONNECT, RSV];
+    target.encode_into(&mut out);
+    out
+}
+
+/// Reads and consumes the next `N` bytes, no more.
+async fn socks5_read<V: ProxyIo, const N: usize>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<[u8; N], Socks5ConnectError> {
+    let bytes = io
+        .read_until(handle, |mut view| {
+            let bytes = <[u8; N]>::try_from(view.data().get(..N)?).ok()?;
+            view.consume(N);
+            Some(bytes)
+        })
+        .await?;
+
+    Ok(bytes)
+}
+
+/// Consumes the next `n` bytes, no more, without looking at them.
+async fn socks5_skip<V: ProxyIo>(
+    io: Io<V>,
+    handle: Handle,
+    n: usize,
+) -> Result<(), Socks5ConnectError> {
+    io.read_until(handle, |mut view| {
+        let whole = view.data().len() >= n;
+        whole.then(|| view.consume(n))
+    })
+    .await?;
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
+    use io_free::{io::Io, net::NetError};
     use secrecy::SecretString;
 
-    use super::*;
+    use crate::{
+        coroutine::{
+            Proxy,
+            script::{HANDLE, Step::*, run, script},
+        },
+        socks::v5::{
+            address::Socks5Address, auth::Socks5Credentials, connect::*, message::Socks5Reply,
+        },
+    };
 
-    fn no_auth() -> Socks5Connect {
-        Socks5Connect::new(Socks5Address::new("example.com", 993).unwrap(), None)
+    const IO: Io<Proxy> = Io::new();
+
+    const GREETING: &[u8] = &[0x05, 0x01, 0x00];
+
+    const GREETING_USER_PASS: &[u8] = &[0x05, 0x02, 0x00, 0x02];
+
+    const AUTH: &[u8] = &[
+        0x01, 0x04, b'u', b's', b'e', b'r', 0x04, b'p', b'a', b's', b's',
+    ];
+
+    /// The `CONNECT` request to `example.com:993`.
+    fn request() -> Vec<u8> {
+        let mut request = vec![0x05, 0x01, 0x00, 0x03, 11];
+        request.extend_from_slice(b"example.com");
+        request.extend_from_slice(&993u16.to_be_bytes());
+        request
     }
 
-    fn with_auth() -> Socks5Connect {
-        let creds = Socks5Credentials::new("user", SecretString::from("pass")).unwrap();
-        Socks5Connect::new(Socks5Address::Ipv4([1, 2, 3, 4].into(), 25), Some(creds))
+    fn target() -> Socks5Address {
+        Socks5Address::new("example.com", 993).unwrap()
     }
 
-    fn wants_write(cor: &mut Socks5Connect, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Yielded(ProxyYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn wants_read(cor: &mut Socks5Connect, arg: Option<&[u8]>) -> usize {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Yielded(ProxyYield::WantsRead(n)) => n,
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn complete_ok(cor: &mut Socks5Connect, arg: Option<&[u8]>) {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn complete_err(cor: &mut Socks5Connect, arg: Option<&[u8]>) -> Socks5ConnectError {
-        match cor.resume(arg) {
-            ProxyCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+    fn credentials() -> Socks5Credentials {
+        Socks5Credentials::new("user", SecretString::from("pass")).unwrap()
     }
 
     #[test]
     fn no_auth_domain_reply_happy_path() {
-        let mut cor = no_auth();
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[0x05, 0x00, 0x00, 0x03]),
+            Read(&[0x03]),
+            Read(&[b'a', b'b', b'c', 0x00, 0x50]),
+        ];
 
-        // greeting: offer no-auth only
-        assert_eq!(wants_write(&mut cor, None), [0x05, 0x01, 0x00]);
-        // method selection read
-        assert_eq!(wants_read(&mut cor, None), 2);
-        // server picks no-auth -> connect request with domain address
-        let req = wants_write(&mut cor, Some(&[0x05, 0x00]));
-        let mut expected = vec![0x05, 0x01, 0x00, 0x03, 11];
-        expected.extend_from_slice(b"example.com");
-        expected.extend_from_slice(&993u16.to_be_bytes());
-        assert_eq!(req, expected);
-        // reply head read
-        assert_eq!(wants_read(&mut cor, None), 4);
-        // reply: success, domain-typed bound address
-        assert_eq!(wants_read(&mut cor, Some(&[0x05, 0x00, 0x00, 0x03])), 1);
-        // domain length = 3 -> tail of 3 + 2 port
-        assert_eq!(wants_read(&mut cor, Some(&[0x03])), 5);
-        complete_ok(&mut cor, Some(&[b'a', b'b', b'c', 0x00, 0x50]));
+        let run = run(socks5_connect(IO, HANDLE, &target(), None), &steps);
+
+        run.output.unwrap();
+        assert!(run.unread.is_empty(), "unread: {:?}", run.unread);
     }
 
     #[test]
     fn user_pass_ipv4_reply_happy_path() {
-        let mut cor = with_auth();
+        let target = Socks5Address::Ipv4([1, 2, 3, 4].into(), 25);
+        let credentials = credentials();
+        let steps = [
+            Write(GREETING_USER_PASS),
+            Read(&[0x05, 0x02]),
+            Write(AUTH),
+            Read(&[0x01, 0x00]),
+            Write(&[0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x00, 25]),
+            Read(&[0x05, 0x00, 0x00, 0x01]),
+            Read(&[0, 0, 0, 0, 0, 0]),
+        ];
 
-        // greeting: offer no-auth + user/pass
-        assert_eq!(wants_write(&mut cor, None), [0x05, 0x02, 0x00, 0x02]);
-        assert_eq!(wants_read(&mut cor, None), 2);
-        // server selects user/pass -> auth sub-negotiation
-        let auth = wants_write(&mut cor, Some(&[0x05, 0x02]));
-        assert_eq!(
-            auth,
-            [
-                0x01, 0x04, b'u', b's', b'e', b'r', 0x04, b'p', b'a', b's', b's'
-            ]
-        );
-        // auth status read
-        assert_eq!(wants_read(&mut cor, None), 2);
-        // auth ok -> connect request
-        let _req = wants_write(&mut cor, Some(&[0x01, 0x00]));
-        assert_eq!(wants_read(&mut cor, None), 4);
-        // reply: success, IPv4 bound address -> tail of 4 + 2
-        assert_eq!(wants_read(&mut cor, Some(&[0x05, 0x00, 0x00, 0x01])), 6);
-        complete_ok(&mut cor, Some(&[0, 0, 0, 0, 0, 0]));
+        let connect = socks5_connect(IO, HANDLE, &target, Some(&credentials));
+        script(connect, &steps).unwrap();
     }
 
     #[test]
     fn server_requires_auth_without_credentials() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        let err = complete_err(&mut cor, Some(&[0x05, 0x02]));
-        assert_eq!(err, Socks5ConnectError::AuthRequired);
+        let steps = [Write(GREETING), Read(&[0x05, 0x02])];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::AuthRequired),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn no_acceptable_method() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        let err = complete_err(&mut cor, Some(&[0x05, 0xFF]));
-        assert_eq!(err, Socks5ConnectError::NoAcceptableAuthMethod);
+        let steps = [Write(GREETING), Read(&[0x05, 0xFF])];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::NoAcceptableAuthMethod),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn rejected_auth() {
-        let mut cor = with_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        wants_write(&mut cor, Some(&[0x05, 0x02]));
-        wants_read(&mut cor, None);
-        let err = complete_err(&mut cor, Some(&[0x01, 0x01]));
-        assert_eq!(err, Socks5ConnectError::AuthRejected);
+        let target = target();
+        let credentials = credentials();
+        let steps = [
+            Write(GREETING_USER_PASS),
+            Read(&[0x05, 0x02]),
+            Write(AUTH),
+            Read(&[0x01, 0x01]),
+        ];
+
+        let connect = socks5_connect(IO, HANDLE, &target, Some(&credentials));
+        let err = script(connect, &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::AuthRejected),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn reply_failure_maps_to_reply_error() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        wants_write(&mut cor, Some(&[0x05, 0x00]));
-        wants_read(&mut cor, None);
-        // REP = 0x04 host unreachable
-        let err = complete_err(&mut cor, Some(&[0x05, 0x04, 0x00, 0x01]));
-        assert_eq!(err, Socks5ConnectError::Reply(Socks5Reply::HostUnreachable));
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[0x05, 0x04, 0x00, 0x01]),
+        ];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::Reply(Socks5Reply::HostUnreachable)),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn unexpected_version() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        let err = complete_err(&mut cor, Some(&[0x04, 0x00]));
-        assert_eq!(err, Socks5ConnectError::UnexpectedVersion(0x04));
+        let steps = [Write(GREETING), Read(&[0x04, 0x00])];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::UnexpectedVersion(0x04)),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn eof_in_method_selection_returns_eof() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        let err = complete_err(&mut cor, Some(&[]));
-        assert_eq!(err, Socks5ConnectError::Eof);
+        let steps = [Write(GREETING), Read(b"")];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(matches!(err, Socks5ConnectError::Eof), "got {err:?}");
     }
 
     #[test]
     fn eof_in_reply_tail_returns_eof() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        wants_write(&mut cor, Some(&[0x05, 0x00]));
-        wants_read(&mut cor, None);
-        assert_eq!(wants_read(&mut cor, Some(&[0x05, 0x00, 0x00, 0x01])), 6);
-        let err = complete_err(&mut cor, Some(&[]));
-        assert_eq!(err, Socks5ConnectError::Eof);
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[0x05, 0x00, 0x00, 0x01]),
+            Read(b""),
+        ];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(matches!(err, Socks5ConnectError::Eof), "got {err:?}");
+    }
+
+    /// A short bound address never opens the tunnel: the coroutine waits
+    /// for the rest, and the stream ending first fails it.
+    #[test]
+    fn short_reply_tail_then_eof_returns_eof() {
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[0x05, 0x00, 0x00, 0x01]),
+            Read(&[0, 0]),
+            Read(b""),
+        ];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(matches!(err, Socks5ConnectError::Eof), "got {err:?}");
+    }
+
+    /// Messages split across reads, or several in one read, are framed by
+    /// their lengths, not by the reads.
+    #[test]
+    fn messages_split_across_reads_complete() {
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05]),
+            Read(&[0x00]),
+            Write(&request),
+            Read(&[0x05, 0x00]),
+            Read(&[0x00, 0x03, 0x03, b'a']),
+            Read(&[b'b', b'c', 0x00]),
+            Read(&[0x50]),
+        ];
+
+        let run = run(socks5_connect(IO, HANDLE, &target(), None), &steps);
+
+        run.output.unwrap();
+        assert!(run.unread.is_empty(), "unread: {:?}", run.unread);
+    }
+
+    /// The bytes the proxy relays right after its reply belong to the
+    /// target: they stay unread for whatever runs next on the stream.
+    #[test]
+    fn bytes_past_the_reply_stay_unread() {
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[
+                0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, b'*', b' ', b'O', b'K',
+            ]),
+        ];
+
+        let run = run(socks5_connect(IO, HANDLE, &target(), None), &steps);
+
+        run.output.unwrap();
+        assert_eq!(run.unread, b"* OK");
+    }
+
+    /// An IPv6 bound address is 16 bytes and a port, consumed whole.
+    #[test]
+    fn ipv6_reply_consumes_its_bound_address() {
+        let request = request();
+        let mut reply = vec![0x05, 0x00, 0x00, 0x04];
+        reply.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        reply.extend_from_slice(&[0; 12]);
+        reply.extend_from_slice(&[0x01, 0xbb, b'*']);
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&reply),
+        ];
+
+        let run = run(socks5_connect(IO, HANDLE, &target(), None), &steps);
+
+        run.output.unwrap();
+        assert_eq!(run.unread, b"*");
     }
 
     #[test]
-    fn short_reply_tail_returns_malformed() {
-        let mut cor = no_auth();
-        wants_write(&mut cor, None);
-        wants_read(&mut cor, None);
-        wants_write(&mut cor, Some(&[0x05, 0x00]));
-        wants_read(&mut cor, None);
-        assert_eq!(wants_read(&mut cor, Some(&[0x05, 0x00, 0x00, 0x01])), 6);
-        let err = complete_err(&mut cor, Some(&[0, 0]));
-        assert_eq!(err, Socks5ConnectError::Malformed);
+    fn unknown_address_type() {
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[0x05, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0, 0]),
+        ];
+
+        let run = run(socks5_connect(IO, HANDLE, &target(), None), &steps);
+
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(err, Socks5ConnectError::UnknownAddressType(0x02)),
+            "got {err:?}"
+        );
+        assert_eq!(run.unread, [0, 0, 0, 0, 0, 0]);
+    }
+
+    /// GSSAPI (`0x01`) was never offered.
+    #[test]
+    fn unsupported_auth_method() {
+        let steps = [Write(GREETING), Read(&[0x05, 0x01])];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::UnsupportedAuthMethod(0x01)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn unexpected_auth_version() {
+        let target = target();
+        let credentials = credentials();
+        let steps = [
+            Write(GREETING_USER_PASS),
+            Read(&[0x05, 0x02]),
+            Write(AUTH),
+            Read(&[0x05, 0x00]),
+        ];
+
+        let connect = socks5_connect(IO, HANDLE, &target, Some(&credentials));
+        let err = script(connect, &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::UnexpectedAuthVersion(0x05)),
+            "got {err:?}"
+        );
+    }
+
+    /// A reply code past `0x08`, the last RFC 1928 defines.
+    #[test]
+    fn unknown_reply() {
+        let request = request();
+        let steps = [
+            Write(GREETING),
+            Read(&[0x05, 0x00]),
+            Write(&request),
+            Read(&[0x05, 0x09, 0x00, 0x01]),
+        ];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::UnknownReply(0x09)),
+            "got {err:?}"
+        );
+    }
+
+    /// A host failing a read ends the handshake at once with its error.
+    #[test]
+    fn failed_read_returns_net_error() {
+        let steps = [Write(GREETING), Fail(NetError::Interrupted)];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::Net(NetError::Interrupted)),
+            "got {err:?}"
+        );
+    }
+
+    /// A failed write never waits for a reply.
+    #[test]
+    fn failed_write_returns_before_reading() {
+        let steps = [Fail(NetError::TimedOut)];
+
+        let err = script(socks5_connect(IO, HANDLE, &target(), None), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, Socks5ConnectError::Net(NetError::TimedOut)),
+            "got {err:?}"
+        );
     }
 }

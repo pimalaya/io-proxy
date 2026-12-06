@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `coroutine::Proxy`, the vocabulary of the two io-free requests the handshakes ask (`NetRead`, `NetWrite`), and `coroutine::ProxyIo`, the bound of the handshakes, so they run over any vocabulary holding those requests.
+
+- Added `client::IO` and `client::HANDLE`, the token and the handle a handshake takes under the std pump.
+
+- Added the `Net` variant to `socks::v5::connect::Socks5ConnectError` and `http::connect::HttpConnectError`: the host's failure of a read or a write, kept whole as its source.
+
+### Changed
+
+- **BREAKING**: Moved the handshakes onto [io-free](https://github.com/pimalaya/io-free): `socks::v5::connect::Socks5Connect` and `http::connect::HttpConnect` become the `async fn` coroutines `socks5_connect(io, handle, &target, credentials)` and `http_connect(io, handle, host, port, credentials)`, borrowing their arguments. `coroutine::ProxyCoroutine`, `ProxyCoroutineState` and the old `ProxyYield` are removed; `ProxyYield` is now the request sum of `Proxy`.
+
+  A coroutine consumes exactly the bytes of its handshake and leaves the bytes past it unread in the host's buffer. `http_connect` rejects an invalid host before asking anything of its host, where `HttpConnect::new` failed.
+
+  A std call moves from:
+
+  ```rust
+  client::connect_socks5(&mut tcp, target, credentials)?;
+  client::connect_http(&mut tcp, "imap.example.org", 993, None)?;
+  ```
+
+  to:
+
+  ```rust
+  client::run(&mut tcp, socks5_connect(IO, HANDLE, &target, credentials.as_ref()))?;
+  client::run(&mut tcp, http_connect(IO, HANDLE, "imap.example.org", 993, None))?;
+  ```
+
+- **BREAKING**: Replaced `client::connect_socks5` and `client::connect_http` with `client::run`, the blocking pump of any handshake over a `Read + Write` stream (`std` feature). It reads one byte per read, so the stream still starts at the tunnel's first byte, and tries an interrupted read or write again.
+
+- **BREAKING**: Moved the `client` module under the `client` feature, the pump alone staying under `std`, and removed `ProxyClientError::Io`: a stream failure reaches the handshake, and comes back as its `Net` error, the `io::Error` in its source chain. The end of the stream during a handshake is now the handshake's `Eof` error, not the `UnexpectedEof` of an exact read.
+
+- **BREAKING**: Removed `PartialEq` and `Eq` from `Socks5ConnectError` and `HttpConnectError`, which `NetError` lacks.
+
+- Added a dependency on io-free, under the `client` feature.
+
+### Removed
+
+- **BREAKING**: Removed `socks::v5::connect::Socks5ConnectError::Malformed`: a read can no longer be short of a message, the coroutine reading until it holds it.
+
+### Fixed
+
+- **BREAKING**: Fixed `socks::v5::auth::Socks5Credentials::new` accepting an empty username or password, which RFC 1929 cannot carry (each field is 1 to 255 bytes): it now fails with the new `Socks5CredentialsError::UsernameEmpty` or `PasswordEmpty`, where the handshake used to send a field no proxy accepts.
+
+- Fixed `http::connect::http_connect` taking a status line outside the HTTP grammar: the version must start with `HTTP/` and the status code be exactly three ASCII digits, so `+200` or `0200` no longer open a tunnel and fail with `MalformedStatus`.
+
 ## [0.3.0] - 2026-11-21
 
 ### Changed

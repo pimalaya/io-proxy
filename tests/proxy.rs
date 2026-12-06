@@ -10,7 +10,7 @@
 //!
 //! Each test opens a TCP connection to a proxy, runs the handshake to
 //! tunnel to the `echo:7` target, then reads the banner back through the
-//! tunnel — proving the tunnel carries the target's bytes and that the
+//! tunnel, proving the tunnel carries the target's bytes and that the
 //! handshake left them unread (the no-over-read guarantee, for real).
 
 #![cfg(all(feature = "std", feature = "socks5", feature = "http"))]
@@ -18,9 +18,13 @@
 use std::{io::Read, net::TcpStream, time::Duration};
 
 use io_proxy::{
-    client::{ProxyClientError, connect_http, connect_socks5},
-    http::connect::{HttpConnectError, HttpCredentials},
-    socks::v5::{address::Socks5Address, auth::Socks5Credentials, connect::Socks5ConnectError},
+    client::{HANDLE, IO, ProxyClientError, run},
+    http::connect::{HttpConnectError, HttpCredentials, http_connect},
+    socks::v5::{
+        address::Socks5Address,
+        auth::Socks5Credentials,
+        connect::{Socks5ConnectError, socks5_connect},
+    },
 };
 use secrecy::SecretString;
 
@@ -56,7 +60,9 @@ fn target() -> Socks5Address {
 fn socks5_no_auth() {
     let _ = env_logger::try_init();
     let mut tcp = proxy(1080);
-    connect_socks5(&mut tcp, target(), None).expect("socks5 handshake");
+    let target = target();
+    let connect = socks5_connect(IO, HANDLE, &target, None);
+    run(&mut tcp, connect).expect("socks5 handshake");
     assert_banner(tcp);
 }
 
@@ -65,22 +71,26 @@ fn socks5_no_auth() {
 fn socks5_auth() {
     let _ = env_logger::try_init();
     let mut tcp = proxy(1081);
+    let target = target();
     let creds = Socks5Credentials::new("test", SecretString::from("secret")).unwrap();
-    connect_socks5(&mut tcp, target(), Some(creds)).expect("socks5 auth handshake");
+    let connect = socks5_connect(IO, HANDLE, &target, Some(&creds));
+    run(&mut tcp, connect).expect("socks5 auth handshake");
     assert_banner(tcp);
 }
 
+/// How a proxy signals bad credentials depends on the proxy: some fail the
+/// RFC 1929 sub-negotiation (`AuthRejected`), others accept it and deny the
+/// request (3proxy, with `ConnectionNotAllowed`), so both `AuthRejected`
+/// and `Reply(_)` pass: the test asserts the failure, not the mechanism.
 #[test]
 #[ignore = "requires proxies via tests/proxy.sh and --ignored"]
 fn socks5_wrong_credentials() {
     let _ = env_logger::try_init();
     let mut tcp = proxy(1081);
+    let target = target();
     let creds = Socks5Credentials::new("test", SecretString::from("wrong")).unwrap();
-    let err = connect_socks5(&mut tcp, target(), Some(creds)).unwrap_err();
-    // How a proxy signals bad credentials is implementation-dependent:
-    // some fail the RFC 1929 sub-negotiation (AuthRejected), others accept
-    // it and then deny the request (e.g. 3proxy → ConnectionNotAllowed).
-    // Both are correctly surfaced; assert the failure, not the mechanism.
+    let connect = socks5_connect(IO, HANDLE, &target, Some(&creds));
+    let err = run(&mut tcp, connect).unwrap_err();
     assert!(
         matches!(
             err,
@@ -97,7 +107,8 @@ fn socks5_wrong_credentials() {
 fn http_no_auth() {
     let _ = env_logger::try_init();
     let mut tcp = proxy(3128);
-    connect_http(&mut tcp, TARGET_HOST, TARGET_PORT, None).expect("http connect");
+    let connect = http_connect(IO, HANDLE, TARGET_HOST, TARGET_PORT, None);
+    run(&mut tcp, connect).expect("http connect");
     assert_banner(tcp);
 }
 
@@ -107,7 +118,8 @@ fn http_auth() {
     let _ = env_logger::try_init();
     let mut tcp = proxy(3129);
     let creds = HttpCredentials::new("test", SecretString::from("secret"));
-    connect_http(&mut tcp, TARGET_HOST, TARGET_PORT, Some(creds)).expect("http auth connect");
+    let connect = http_connect(IO, HANDLE, TARGET_HOST, TARGET_PORT, Some(&creds));
+    run(&mut tcp, connect).expect("http auth connect");
     assert_banner(tcp);
 }
 
@@ -117,7 +129,8 @@ fn http_wrong_credentials() {
     let _ = env_logger::try_init();
     let mut tcp = proxy(3129);
     let creds = HttpCredentials::new("test", SecretString::from("wrong"));
-    let err = connect_http(&mut tcp, TARGET_HOST, TARGET_PORT, Some(creds)).unwrap_err();
+    let connect = http_connect(IO, HANDLE, TARGET_HOST, TARGET_PORT, Some(&creds));
+    let err = run(&mut tcp, connect).unwrap_err();
     assert!(
         matches!(err, ProxyClientError::Http(HttpConnectError::Refused(407))),
         "expected Refused(407), got {err:?}"

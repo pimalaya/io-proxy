@@ -16,9 +16,15 @@ use crate::socks::v5::AUTH_VERSION;
 /// Failure building [`Socks5Credentials`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum Socks5CredentialsError {
+    /// The username is empty: RFC 1929 carries 1 to 255 bytes.
+    #[error("SOCKS5 username empty (min 1 byte)")]
+    UsernameEmpty,
     /// The username exceeds the 255-byte field limit.
     #[error("SOCKS5 username too long: {0} bytes (max 255)")]
     UsernameTooLong(usize),
+    /// The password is empty: RFC 1929 carries 1 to 255 bytes.
+    #[error("SOCKS5 password empty (min 1 byte)")]
+    PasswordEmpty,
     /// The password exceeds the 255-byte field limit.
     #[error("SOCKS5 password too long: {0} bytes (max 255)")]
     PasswordTooLong(usize),
@@ -34,19 +40,22 @@ pub struct Socks5Credentials {
 }
 
 impl Socks5Credentials {
-    /// Builds credentials, validating both fields against the 255-byte
-    /// limit RFC 1929 imposes on each.
+    /// Builds credentials, validating both fields against the 1 to 255
+    /// bytes RFC 1929 allows each.
     pub fn new(
         username: &str,
         password: SecretString,
     ) -> Result<Socks5Credentials, Socks5CredentialsError> {
-        if username.len() > 255 {
-            return Err(Socks5CredentialsError::UsernameTooLong(username.len()));
+        match username.len() {
+            0 => return Err(Socks5CredentialsError::UsernameEmpty),
+            len if len > 255 => return Err(Socks5CredentialsError::UsernameTooLong(len)),
+            _ => {}
         }
 
-        let len = password.expose_secret().len();
-        if len > 255 {
-            return Err(Socks5CredentialsError::PasswordTooLong(len));
+        match password.expose_secret().len() {
+            0 => return Err(Socks5CredentialsError::PasswordEmpty),
+            len if len > 255 => return Err(Socks5CredentialsError::PasswordTooLong(len)),
+            _ => {}
         }
 
         Ok(Socks5Credentials {
@@ -106,6 +115,18 @@ mod tests {
         assert!(matches!(
             Socks5Credentials::new("u", SecretString::from(long)),
             Err(Socks5CredentialsError::PasswordTooLong(256))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_fields() {
+        assert!(matches!(
+            Socks5Credentials::new("", SecretString::from("p")),
+            Err(Socks5CredentialsError::UsernameEmpty)
+        ));
+        assert!(matches!(
+            Socks5Credentials::new("u", SecretString::from("")),
+            Err(Socks5CredentialsError::PasswordEmpty)
         ));
     }
 

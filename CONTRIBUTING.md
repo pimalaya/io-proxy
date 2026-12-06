@@ -13,13 +13,14 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-io-proxy ships the I/O-free coroutines plus one optional std-blocking pump. There is no TLS layer: the crate opens no connections, it tunnels a stream the caller already holds, and any TLS handshake happens on top of the tunnel afterwards. Each protocol is gated on its own feature so a consumer pulls in only what it tunnels through.
+io-proxy ships the I/O-free coroutines (`async fn` handshakes on io-free, asking reads and writes only) plus one optional std-blocking pump. There is no TLS layer: the crate opens no connections, it tunnels a stream the caller already holds, and any TLS handshake happens on top of the tunnel afterwards. Each protocol is gated on its own feature so a consumer pulls in only what it tunnels through.
 
 ```sh
+cargo build --no-default-features --features client           # the vocabulary, the token and the error, no protocol
 cargo build --no-default-features --features socks5           # SOCKS5 coroutines only, no std leak
 cargo build --no-default-features --features http             # HTTP CONNECT coroutines only
-cargo build --no-default-features --features socks5,http,client  # both protocols plus the blocking pump
-cargo build                                                   # default: socks5 + http + client
+cargo build --no-default-features --features socks5,http,std  # both protocols plus the blocking pump
+cargo build                                                   # default: socks5 + http + std
 ```
 
 ## Integration tests
